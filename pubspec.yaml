@@ -1,0 +1,457 @@
+dependencies:
+  flutter:
+    sdk: flutter
+  sqflite: ^2.2.8
+  path_provider: ^2.0.14
+  path: ^1.8.3
+  intl: ^0.18.1
+  connectivity_plus: ^4.1.1
+  // lib/main.dart
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
+import 'package:path/path.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:sqflite/sqflite.dart';
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final db = await AppDatabase.instance.database;
+  runApp(MyApp());
+}
+
+class MyApp extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Camp Stock Inventory',
+      theme: ThemeData(primarySwatch: Colors.blue),
+      home: EntryFormPage(),
+    );
+  }
+}
+
+/* -------------------------
+   Models
+-------------------------*/
+class Item {
+  String category;
+  String name;
+  String unit;
+  String code;
+  int quantity;
+  String description;
+
+  Item({
+    this.category = '',
+    this.name = '',
+    this.unit = '',
+    this.code = '',
+    this.quantity = 0,
+    this.description = '',
+  });
+
+  Map<String, dynamic> toMap() => {
+        'category': category,
+        'name': name,
+        'unit': unit,
+        'code': code,
+        'quantity': quantity,
+        'description': description,
+      };
+
+  factory Item.fromMap(Map<String, dynamic> m) => Item(
+        category: m['category'] ?? '',
+        name: m['name'] ?? '',
+        unit: m['unit'] ?? '',
+        code: m['code'] ?? '',
+        quantity: m['quantity'] ?? 0,
+        description: m['description'] ?? '',
+      );
+}
+
+class Entry {
+  int? id;
+  String campName;
+  String entryBy;
+  String entryDate;
+  String inventoryType;
+  List<Item> items;
+  int synced; // 0 = false, 1 = true
+  String timestamp;
+
+  Entry({
+    this.id,
+    required this.campName,
+    required this.entryBy,
+    required this.entryDate,
+    required this.inventoryType,
+    required this.items,
+    this.synced = 0,
+    required this.timestamp,
+  });
+
+  Map<String, dynamic> toMap() => {
+        'id': id,
+        'campName': campName,
+        'entryBy': entryBy,
+        'entryDate': entryDate,
+        'inventoryType': inventoryType,
+        'items': jsonEncode(items.map((i) => i.toMap()).toList()),
+        'synced': synced,
+        'timestamp': timestamp,
+      };
+
+  factory Entry.fromMap(Map<String, dynamic> m) => Entry(
+        id: m['id'],
+        campName: m['campName'],
+        entryBy: m['entryBy'],
+        entryDate: m['entryDate'],
+        inventoryType: m['inventoryType'],
+        items: (jsonDecode(m['items']) as List)
+            .map((e) => Item.fromMap(e as Map<String, dynamic>))
+            .toList(),
+        synced: m['synced'] ?? 0,
+        timestamp: m['timestamp'],
+      );
+}
+
+/* -------------------------
+   Database helper (singleton)
+-------------------------*/
+class AppDatabase {
+  AppDatabase._privateConstructor();
+  static final AppDatabase instance = AppDatabase._privateConstructor();
+  static Database? _db;
+
+  Future<Database> get database async {
+    if (_db != null) return _db!;
+    _db = await _initDB('camp_stock.db');
+    return _db!;
+  }
+
+  Future<Database> _initDB(String fileName) async {
+    final docs = await getApplicationDocumentsDirectory();
+    final pathDb = join(docs.path, fileName);
+    return await openDatabase(pathDb, version: 1, onCreate: _onCreate);
+  }
+
+  Future _onCreate(Database db, int version) async {
+    await db.execute('''
+      CREATE TABLE entries(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        campName TEXT,
+        entryBy TEXT,
+        entryDate TEXT,
+        inventoryType TEXT,
+        items TEXT,
+        synced INTEGER,
+        timestamp TEXT
+      )
+    ''');
+  }
+
+  Future<int> insertEntry(Entry e) async {
+    final db = await database;
+    return await db.insert('entries', e.toMap());
+  }
+
+  Future<List<Entry>> getAllEntries() async {
+    final db = await database;
+    final maps = await db.query('entries', orderBy: 'id DESC');
+    return maps.map((m) => Entry.fromMap(m)).toList();
+  }
+}
+
+/* -------------------------
+   UI: Entry Form Page
+-------------------------*/
+class EntryFormPage extends StatefulWidget {
+  @override
+  State<EntryFormPage> createState() => _EntryFormPageState();
+}
+
+class _EntryFormPageState extends State<EntryFormPage> {
+  final _formKey = GlobalKey<FormState>();
+  final _campController = TextEditingController();
+  final _entryByController = TextEditingController();
+  DateTime _selectedDate = DateTime.now();
+  String _inventoryType = '';
+  List<Item> items = [];
+
+  @override
+  void initState() {
+    super.initState();
+    items.add(Item());
+  }
+
+  @override
+  void dispose() {
+    _campController.dispose();
+    _entryByController.dispose();
+    super.dispose();
+  }
+
+  void _addItem() {
+    setState(() => items.add(Item()));
+  }
+
+  void _removeItem(int index) {
+    setState(() {
+      items.removeAt(index);
+      if (items.isEmpty) items.add(Item());
+    });
+  }
+
+  Future<void> _saveEntry() async {
+    if (!_formKey.currentState!.validate()) return;
+    final f = DateFormat('yyyy-MM-dd');
+    final entry = Entry(
+      campName: _campController.text.trim(),
+      entryBy: _entryByController.text.trim(),
+      entryDate: f.format(_selectedDate),
+      inventoryType: _inventoryType,
+      items: items,
+      synced: 0,
+      timestamp: DateTime.now().toIso8601String(),
+    );
+    await AppDatabase.instance.insertEntry(entry);
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Saved locally')));
+    // TODO: trigger sync logic
+    _clearForm();
+  }
+
+  void _clearForm() {
+    setState(() {
+      _campController.clear();
+      _entryByController.clear();
+      _selectedDate = DateTime.now();
+      _inventoryType = '';
+      items = [Item()];
+    });
+  }
+
+  void _openSavedEntries() {
+    Navigator.of(context).push(MaterialPageRoute(builder: (_) => SavedEntriesPage()));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text('Camp Stock Inventory'),
+        actions: [
+          IconButton(onPressed: _openSavedEntries, icon: Icon(Icons.list)),
+        ],
+      ),
+      body: SingleChildScrollView(
+        padding: EdgeInsets.all(12),
+        child: Form(
+          key: _formKey,
+          child: Column(
+            children: [
+              TextFormField(
+                controller: _campController,
+                decoration: InputDecoration(labelText: 'Camp Name *'),
+                validator: (v) => v == null || v.trim().isEmpty ? 'Required' : null,
+              ),
+              SizedBox(height: 8),
+              TextFormField(
+                controller: _entryByController,
+                decoration: InputDecoration(labelText: 'Entry By *'),
+                validator: (v) => v == null || v.trim().isEmpty ? 'Required' : null,
+              ),
+              SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: InputDecorator(
+                      decoration: InputDecoration(labelText: 'Entry Date'),
+                      child: TextButton(
+                        onPressed: () async {
+                          final d = await showDatePicker(
+                            context: context,
+                            initialDate: _selectedDate,
+                            firstDate: DateTime(2000),
+                            lastDate: DateTime(2100),
+                          );
+                          if (d != null) setState(() => _selectedDate = d);
+                        },
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(DateFormat('yyyy-MM-dd').format(_selectedDate)),
+                        ),
+                      ),
+                    ),
+                  ),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _inventoryType.isEmpty ? null : _inventoryType,
+                      items: ['Received', 'Dispatched', 'Returned', 'Damaged', 'Production']
+                          .map((e) => DropdownMenuItem(child: Text(e), value: e))
+                          .toList(),
+                      onChanged: (v) => setState(() => _inventoryType = v ?? ''),
+                      decoration: InputDecoration(labelText: 'Inventory Type'),
+                      validator: (v) => v == null || v.isEmpty ? 'Required' : null,
+                    ),
+                  ),
+                ],
+              ),
+              SizedBox(height: 12),
+              ListView.builder(
+                shrinkWrap: true,
+                physics: NeverScrollableScrollPhysics(),
+                itemCount: items.length,
+                itemBuilder: (ctx, i) {
+                  final it = items[i];
+                  return Card(
+                    margin: EdgeInsets.symmetric(vertical: 6),
+                    child: Padding(
+                      padding: EdgeInsets.all(8),
+                      child: Column(
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextFormField(
+                                  initialValue: it.name,
+                                  decoration: InputDecoration(labelText: 'Item Name'),
+                                  onChanged: (v) => it.name = v,
+                                  validator: (v) {
+                                    if (items.any((x) => x.name.trim().isEmpty)) {
+                                      return 'All items need a name';
+                                    }
+                                    return null;
+                                  },
+                                ),
+                              ),
+                              IconButton(icon: Icon(Icons.delete_forever), onPressed: () => _removeItem(i))
+                            ],
+                          ),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextFormField(
+                                  initialValue: it.quantity == 0 ? '' : it.quantity.toString(),
+                                  decoration: InputDecoration(labelText: 'Quantity'),
+                                  keyboardType: TextInputType.number,
+                                  onChanged: (v) => it.quantity = int.tryParse(v) ?? 0,
+                                  validator: (v) {
+                                    if (v == null || v.trim().isEmpty) return 'Qty required';
+                                    if (int.tryParse(v) == null) return 'Number required';
+                                    return null;
+                                  },
+                                ),
+                              ),
+                              SizedBox(width: 8),
+                              Expanded(
+                                child: TextFormField(
+                                  initialValue: it.unit,
+                                  decoration: InputDecoration(labelText: 'Unit'),
+                                  onChanged: (v) => it.unit = v,
+                                ),
+                              ),
+                            ],
+                          ),
+                          SizedBox(height: 6),
+                          TextFormField(
+                            initialValue: it.description,
+                            decoration: InputDecoration(labelText: 'Description'),
+                            onChanged: (v) => it.description = v,
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+              SizedBox(height: 8),
+              Row(
+                children: [
+                  ElevatedButton(onPressed: _addItem, child: Text('+ Add Item')),
+                  SizedBox(width: 12),
+                  ElevatedButton(onPressed: _saveEntry, child: Text('Save')),
+                  SizedBox(width: 12),
+                  OutlinedButton(onPressed: _clearForm, child: Text('Clear')),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/* -------------------------
+   Saved Entries Page
+-------------------------*/
+class SavedEntriesPage extends StatefulWidget {
+  @override
+  State<SavedEntriesPage> createState() => _SavedEntriesPageState();
+}
+
+class _SavedEntriesPageState extends State<SavedEntriesPage> {
+  List<Entry> entries = [];
+  bool loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final all = await AppDatabase.instance.getAllEntries();
+    setState(() {
+      entries = all;
+      loading = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text('Saved Entries'),
+      ),
+      body: loading
+          ? Center(child: CircularProgressIndicator())
+          : entries.isEmpty
+              ? Center(child: Text('No entries yet'))
+              : ListView.builder(
+                  itemCount: entries.length,
+                  itemBuilder: (ctx, i) {
+                    final e = entries[i];
+                    return ListTile(
+                      title: Text('${e.campName} — ${e.inventoryType}'),
+                      subtitle: Text('${e.entryBy} • ${e.entryDate} • ${e.items.length} item(s)'),
+                      trailing: e.synced == 1 ? Icon(Icons.cloud_done, color: Colors.green) : Icon(Icons.cloud_off),
+                      onTap: () {
+                        showModalBottomSheet(
+                          context: context,
+                          builder: (_) => Padding(
+                            padding: EdgeInsets.all(12),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text('Camp: ${e.campName}', style: TextStyle(fontWeight: FontWeight.bold)),
+                                SizedBox(height: 6),
+                                Text('Entry By: ${e.entryBy}'),
+                                SizedBox(height: 6),
+                                Text('Date: ${e.entryDate}'),
+                                SizedBox(height: 6),
+                                Text('Items (${e.items.length}):'),
+                                ...e.items.map((it) => Text('- ${it.name} x${it.quantity}')),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    );
+                  }),
+    );
+  }
+}
